@@ -1,0 +1,10 @@
+{
+    "targets": ["0.6.3"],
+    "main": "main.mod.js",
+    "dependencies": [
+        {
+            "id": "pmlapi",
+            "version": "0.2.2"
+        }
+    ]
+}
