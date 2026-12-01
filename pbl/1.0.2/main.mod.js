@@ -13,13 +13,11 @@ class PolyBlockLoader extends PolyMod {
             );
         return "m" === n ? i : "a" === n ? i.call(e) : i ? i.value : t.get(e);
     };
-    addUrlsToList = (modelUrls) => {
+    addUrlsToList = (modelUrls, trackOffset = 0) => {
         return Promise.all(
-            modelUrls.map((modelUrl) => {
-                return this.loadModelMetadata(modelUrl);
-            })
-        ).then(() => {
-            this.hotLoadMain();
+            modelUrls.map((modelUrl) => this.loadModelMetadata(modelUrl))
+        ).then((models) => {
+            this.hotLoadMain(models, trackOffset);
         });
     }
     loadModelMetadata = async (modelUrl) => {
@@ -161,7 +159,10 @@ class PolyBlockLoader extends PolyMod {
     rememberTrackMetadata = (metadata) => {
         const hasModelUrls = Array.isArray(metadata.urls) && metadata.urls.length > 0;
         if (hasModelUrls) {
-            this.trackUrlsByMetadata.set(this.trackMetadataKey(metadata), metadata.urls);
+            this.trackUrlsByMetadata.set(this.trackMetadataKey(metadata), {
+                urls: metadata.urls,
+                offset: metadata.offset ?? 0,
+            });
         }
         if (null != metadata.offset || hasModelUrls) {
             this.log("Read modified track metadata", {
@@ -339,7 +340,8 @@ class PolyBlockLoader extends PolyMod {
             wrappedError.cause = failures[0].result.reason;
             throw wrappedError;
         }
-        this.hotLoadMain();
+        const orderedModels = urls.map((url) => this.models.find((m) => m.url === url)).filter(Boolean);
+        this.hotLoadMain(orderedModels);
     }
     trackMetadataKey = (metadata) => {
         return JSON.stringify([
@@ -755,7 +757,7 @@ class PolyBlockLoader extends PolyMod {
                     A = u(h, c);
                 }
                 if (null != pblUrls && pblUrls.length > 0) {
-                    ActivePolyModLoader.getMod("${this.modID}").addUrlsToList(pblUrls).catch((error) => console.error("PolyBlockLoader failed to load track models", error));
+                    ActivePolyModLoader.getMod("${this.modID}").addUrlsToList(pblUrls, pblOffset).catch((error) => console.error("PolyBlockLoader failed to load track models", error));
                 }
             `,
         });
@@ -998,15 +1000,18 @@ class PolyBlockLoader extends PolyMod {
             }, 0);
         });
         this.pApi.editorExtras.addEventListener("enteredtrack", (event) => {
-            const urls = this.trackUrlsByMetadata.get(this.trackMetadataKey(event));
-            this.loadedInEditor = null == urls ? [] : [...urls];
+            const trackData = this.trackUrlsByMetadata.get(this.trackMetadataKey(event));
+            const urls = trackData?.urls ?? [];
+            const offset = trackData?.offset ?? 0;
+            this.loadedInEditor = [...urls];
             this.trackUrlsSelected = true;
-            if (null == urls) return;
+            if (urls.length === 0) return;
             this.log("Entered track with modified PBL metadata", {
                 name: event.name,
-                modelUrls: this.loadedInEditor.length,
+                offset,
+                modelUrls: urls.length,
             });
-            this.hotLoadSimWorkerFromUrls(urls).catch((error) => console.error("PolyBlockLoader failed to load track models", error));
+            this.hotLoadSimWorkerFromUrls(urls, false, offset).catch((error) => console.error("PolyBlockLoader failed to load track models", error));
         });
 
         pml.registerClassMixin("wu.prototype", "init", {
@@ -1040,11 +1045,46 @@ class PolyBlockLoader extends PolyMod {
             `,
         });
     }
-    hotLoadMain = () => {
+    hotLoadMain = (orderedModels = null, trackOffset = 0) => {
         this.modelUrls = [];
         this.blockIds = [];
         this.blockTextIds = [];
-        for (const model of this.models) {
+
+        // Align block ID registration to track's offset (vanilla block count at track creation)
+        if (trackOffset > 0) {
+            const editorExtras = this.pApi.editorExtras;
+            const currentVanillaCount = editorExtras.registeredBlocks?.length ?? 0;
+            if (currentVanillaCount < trackOffset) {
+                const padCount = trackOffset - currentVanillaCount;
+                this.log("Padding block registration to match track offset", {
+                    trackOffset,
+                    currentVanillaCount,
+                    padCount,
+                });
+                for (let i = 0; i < padCount; i++) {
+                    const dummyId = `__pbl_pad_${i}_${Date.now()}`;
+                    editorExtras.registerBlock(
+                        dummyId,
+                        0, // categoryId (Environment)
+                        "", // checksum
+                        "", // sceneName
+                        "", // modelName
+                        editorExtras.BlockColors.Environment,
+                        0, // editorOverlap
+                        {},
+                    );
+                }
+            } else if (currentVanillaCount > trackOffset) {
+                this.log("Warning: current vanilla block count exceeds track offset", {
+                    trackOffset,
+                    currentVanillaCount,
+                    diff: currentVanillaCount - trackOffset,
+                });
+            }
+        }
+
+        const modelsToRegister = orderedModels ?? this.models;
+        for (const model of modelsToRegister) {
             this.registerModelWithApi(model);
             this.modelUrls.push(`${model.url}.glb`);
             for (const block in model.blocks) {
@@ -1053,15 +1093,16 @@ class PolyBlockLoader extends PolyMod {
             }
         }
     }
-    hotLoadSimWorkerFromUrls = async (urls, forceReload = false) => {
+    hotLoadSimWorkerFromUrls = async (urls, forceReload = false, trackOffset = 0) => {
         this.log("Queueing model registration", {
             modelUrls: urls.length,
             forceReload,
+            trackOffset,
         });
         const previous = this.simLoadQueue || Promise.resolve();
         const current = previous.catch(() => {}).then(async () => {
             const usedModels = await Promise.all(urls.map((modelUrl) => this.loadModelMetadata(modelUrl)));
-            this.hotLoadMain();
+            this.hotLoadMain(usedModels, trackOffset);
             await this.hotLoadSimWorker(usedModels, forceReload);
         });
         this.simLoadQueue = current;
