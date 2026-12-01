@@ -176,23 +176,43 @@ class PolyBlockLoader extends PolyMod {
         if ("string" != typeof trackString) return;
         const normalizedTrackString = trackString.replace(/\s+/g, "");
         if (!normalizedTrackString.startsWith("PolyTrack2")) return;
-        const decodeBase64Url = (value) => {
-            const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
-            if (!/^[A-Za-z0-9+/]*={0,2}$/.test(base64)) return null;
-            const unpadded = base64.replace(/=+$/, "");
-            const remainder = unpadded.length % 4;
-            if (remainder === 1) return null;
-            let binary;
+        // PolyTrack uses a custom base62 encoding (not standard base64url).
+        // The decoder is in PolyTrack's internal module 7754 (exported as D),
+        // but that module is not globally accessible. We replicate the algorithm here.
+        const decodePolyTrackBase62 = (value) => {
             try {
-                binary = atob(unpadded + "=".repeat((4 - remainder) % 4));
+                // PolyTrack's base62 alphabet (A-Z, a-z, 0-9)
+                const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+                // Build lookup table (ASCII char code -> base62 value, or -1 if invalid)
+                const lookup = new Int8Array(128);
+                for (let i = 0; i < 128; i++) lookup[i] = -1;
+                for (let i = 0; i < 62; i++) lookup[alphabet.charCodeAt(i)] = i;
+                // a = 30 = 0b11110 - mask to check if top 5 bits are all set
+                const a = 30;
+                const result = [];
+                let bitBuffer = 0, bitCount = 0;
+                for (let i = 0; i < value.length; i++) {
+                    const charCode = value.charCodeAt(i);
+                    if (charCode >= 128) return null;
+                    const l = lookup[charCode];
+                    if (l === -1) return null; // invalid char
+                    // Variable width: if (l & 30) == 30, use 5 bits; else use 6 bits
+                    const is5bit = (l & a) === a;
+                    const bits = is5bit ? 5 : 6;
+                    const val = is5bit ? l & 31 : l;
+                    bitBuffer = bitBuffer | (val << bitCount);
+                    bitCount += bits;
+                    while (bitCount >= 8) {
+                        result.push(bitBuffer & 255);
+                        bitBuffer >>= 8;
+                        bitCount -= 8;
+                    }
+                }
+                // PolyTrack's decoder drops trailing bits (non-byte-aligned output)
+                return new Uint8Array(result);
             } catch {
                 return null;
             }
-            const bytes = new Uint8Array(binary.length);
-            for (let index = 0; index < binary.length; index++) {
-                bytes[index] = binary.charCodeAt(index);
-            }
-            return bytes;
         };
         const inflateWithPolyTrack = (bytes, asText) => {
             const Inflate = this.pml.getFromPolyTrack("i(3075).Ay.Inflate");
@@ -236,7 +256,7 @@ class PolyBlockLoader extends PolyMod {
                 throw wrappedError;
             }
         };
-        const outerCompressed = decodeBase64Url(normalizedTrackString.substring(10));
+        const outerCompressed = decodePolyTrackBase62(normalizedTrackString.substring(10));
         if (null == outerCompressed) {
             this.log("Could not decode the PolyTrack2 export string; deferring to the standard importer");
             return;
@@ -248,7 +268,7 @@ class PolyBlockLoader extends PolyMod {
             this.log("Could not inspect the PolyTrack2 export envelope; deferring to the standard importer", error);
             return;
         }
-        const innerCompressed = decodeBase64Url(innerBase64);
+        const innerCompressed = decodePolyTrackBase62(innerBase64);
         if (null == innerCompressed) {
             this.log("Could not decode the PolyTrack2 metadata payload; deferring to the standard importer");
             return;
@@ -329,57 +349,105 @@ class PolyBlockLoader extends PolyMod {
         ]);
     }
     promptUserForNewModel = () => {
-        let menuDiv = document.getElementById("ui").children[0];
+        const menuDiv = [...document.getElementById("ui").children].find(
+            (elem) => elem.classList.contains("menu-ui"),
+        );
+        if (null == menuDiv) throw new Error("PolyBlockLoader could not find the PolyTrack menu UI");
 
-        let promptDiv = document.createElement("div");
-        promptDiv.className = "nickname";
+        const overlay = document.createElement("div");
+        overlay.style.cssText = `
+            position: absolute; inset: 0;
+            display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            background: rgba(20,20,45,0.85);
+            backdrop-filter: blur(4px);
+            z-index: 10;
+        `;
 
-        let modelUrlHead = document.createElement("h1");
-        modelUrlHead.innerText = "Model URL";
-        modelUrlHead.style = "float: left;";
-        promptDiv.appendChild(modelUrlHead);
+        const card = document.createElement("div");
+        card.style.cssText = `
+            background: var(--surface-color);
+            padding: 24px 32px;
+            display: flex; flex-direction: column; gap: 16px;
+            min-width: 480px; max-width: 680px; width: 90%;
+        `;
 
-        let urlInput = document.createElement("input");
+        const heading = document.createElement("h2");
+        heading.textContent = "Add Model";
+        heading.style.cssText = "margin: 0; font-weight: normal; font-size: 32px; color: var(--text-color);";
+        card.appendChild(heading);
+
+        const urlInput = document.createElement("input");
         urlInput.type = "text";
-        promptDiv.appendChild(urlInput);
+        urlInput.placeholder = "https://example.com/mymodel";
+        urlInput.style.cssText = `
+            width: 100%; box-sizing: border-box;
+            padding: 10px 14px; font-size: 22px;
+            font-family: ForcedSquare, Arial, sans-serif;
+            background: var(--surface-secondary-color);
+            border: 2px solid var(--button-color);
+            color: var(--text-color); outline: none;
+        `;
+        urlInput.addEventListener("focus", () => {
+            urlInput.style.borderColor = "var(--button-hover-color)";
+        });
+        urlInput.addEventListener("blur", () => {
+            urlInput.style.borderColor = "var(--button-color)";
+        });
+        card.appendChild(urlInput);
 
+        const warningLine = document.createElement("p");
+        warningLine.style.cssText = "margin: 0; font-size: 18px; color: #f66;";
+        warningLine.textContent = "Only install models from trusted sources.";
+        card.appendChild(warningLine);
 
-        let warningh2 = document.createElement("h2");
-        warningh2.style = "color: #f66;margin:5px;";
-        warningh2.innerText = "Only install models from trusted sources!";
-        promptDiv.appendChild(warningh2);
+        const buttonRow = document.createElement("div");
+        buttonRow.className = "button-bar";
+        buttonRow.style.cssText = "position: static; display: flex; justify-content: space-between; padding: 0; background: none;";
 
-        let importButton = document.createElement("button");
-        importButton.style = "float: right;";
+        const backButton = document.createElement("button");
+        backButton.className = "button";
+        backButton.innerHTML = `<img class="button-icon" src="images/back.svg"> Back`;
+        backButton.addEventListener("click", () => {
+            overlay.remove();
+            this.showBlockList();
+        });
+
+        const importButton = document.createElement("button");
         importButton.className = "button right";
         importButton.innerHTML = `<img class="button-icon" src="images/import.svg"> Import`;
         importButton.addEventListener("click", async () => {
-            // this.pApi.soundManager.playUIClick();
+            const url = urlInput.value.trim();
+            if (!url) return;
             importButton.disabled = true;
+            backButton.disabled = true;
+            warningLine.style.color = "var(--text-color)";
+            warningLine.textContent = "Loading…";
             try {
-                await this.hotLoadSimWorkerFromUrls([urlInput.value]);
-                promptDiv.remove();
+                await this.hotLoadSimWorkerFromUrls([url]);
+                this.loadedInEditor.indexOf(url) === -1 && this.loadedInEditor.push(url);
+                this.trackUrlsSelected = true;
+                overlay.remove();
                 this.showBlockList();
             } catch (error) {
                 console.error("PolyBlockLoader failed to import model", error);
-                warningh2.innerText = `Failed to import model: ${error.message}`;
+                warningLine.style.color = "#f66";
+                warningLine.textContent = `Error: ${error.message}`;
                 importButton.disabled = false;
+                backButton.disabled = false;
             }
         });
-        promptDiv.appendChild(importButton);
 
-        let goBackButton = document.createElement("button");
-        goBackButton.style = "float: left;";
-        goBackButton.className = "button left";
-        goBackButton.innerHTML = `<img class="button-icon" src="images/back.svg"> Back`;
-        goBackButton.addEventListener("click", () => {
-            // this.pApi.soundManager.playUIClick();
-            promptDiv.remove();
-            this.showBlockList();
+        urlInput.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") importButton.click();
         });
-        promptDiv.appendChild(goBackButton);
 
-        menuDiv.appendChild(promptDiv);
+        buttonRow.appendChild(backButton);
+        buttonRow.appendChild(importButton);
+        card.appendChild(buttonRow);
+        overlay.appendChild(card);
+        menuDiv.appendChild(overlay);
+        urlInput.focus();
     };
     showBlockList = () => {
         const menuDiv = [...document.getElementById("ui").children].find(
@@ -392,316 +460,112 @@ class PolyBlockLoader extends PolyMod {
                 element.classList.contains("button-bar"),
         );
         for (const element of hiddenMenuElements) element.classList.add("hidden");
-        let modelsDiv = document.createElement("div");
-        modelsDiv.className = "leaderboard";
-        modelsDiv.style = `position: absolute;
-                            top: 50%;
-                            left: 50%;
-                            transform: translate(-50%, -50%);`
 
-        let loadedModelsLabel = document.createElement("h2");
-        loadedModelsLabel.textContent = "Models for Current Track";
-        modelsDiv.appendChild(loadedModelsLabel);
+        // --- outer panel ---
+        const panel = document.createElement("div");
+        panel.className = "leaderboard-ui";
+        panel.style.cssText = "position: absolute; inset: 0; width: 100%; z-index: 10;";
 
-        let modelsContainer = document.createElement("div");
-        modelsContainer.className = "container";
-        modelsDiv.appendChild(modelsContainer);
+        const heading = document.createElement("h2");
+        heading.textContent = "Models for Current Track";
+        panel.appendChild(heading);
 
+        // --- scrollable list ---
+        const listContainer = document.createElement("div");
+        listContainer.className = "container";
+        panel.appendChild(listContainer);
+
+        // --- track which model is selected ---
         let selectedModel = null;
-        for(let model of this.models) {
-            let modelUrl = model.url;
-            let modelDiv = document.createElement("div");
-            modelDiv.style = `--text-color: #fff;
-                --text-disabled-color: #5d6a7c;
-                --surface-color: #28346a;
-                --surface-secondary-color: #212b58;
-                --surface-tertiary-color: #192042;
-                --surface-transparent-color: rgba(40, 52, 106, 0.5);
-                --button-color: #112052;
-                --button-hover-color: #334b77;
-                --button-active-color: #151f41;
-                --button-disabled-color: #313d53;
-                scrollbar-color: #7272c2 #223;
-                -webkit-tap-highlight-color: transparent;
-                user-select: none;
-                text-align: left;
-                pointer-events: auto;
-                font-family: ForcedSquare, Arial, sans-serif;
-                line-height: 1;
-                position: relative;
-                margin: 10px 10px 0 10px;
-                padding: 0;`;
 
-            let modelMainButton = document.createElement("button");
-            modelMainButton.id = `${modelUrl}`;
-            modelMainButton.className = "button";
-            modelMainButton.style = `    --text-color: #fff;
-                --text-disabled-color: #5d6a7c;
-                --surface-color: #28346a;
-                --surface-secondary-color: #212b58;
-                --surface-tertiary-color: #192042;
-                --surface-transparent-color: rgba(40, 52, 106, 0.5);
-                --button-color: #112052;
-                --button-hover-color: #334b77;
-                --button-active-color: #151f41;
-                --button-disabled-color: #313d53;
-                scrollbar-color: #7272c2 #223;
-                -webkit-tap-highlight-color: transparent;
-                font-family: ForcedSquare, Arial, sans-serif;
-                line-height: 1;
-                position: relative;
-                border: none;
-                color: var(--text-color);
-                font-size: 32px;
-                pointer-events: auto;
-                user-select: none;
-                cursor: pointer;
-                margin: 0;
-                padding: 0;
-                vertical-align: top;
-                width: 100%;
-                height: 100px;
-                clip-path: polygon(0 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
-                text-align: left;
-                white-space: nowrap;`;
-            modelMainButton.innerHTML = `<img src="${polyMod.iconSrc}" style="max-width:100px;max-height=100px;">`;
-            modelMainButton.addEventListener("click", () => {
-                if (selectedModel === modelMainButton) {
-                    removeButton.disabled = true;
-                    loadButton.disabled = true;
-                    modelMainButton.style = `    --text-color: #fff;
-                    --text-disabled-color: #5d6a7c;
-                    --surface-color: #28346a;
-                    --surface-secondary-color: #212b58;
-                    --surface-tertiary-color: #192042;
-                    --surface-transparent-color: rgba(40, 52, 106, 0.5);
-                    --button-color: #112052;
-                    --button-hover-color: #334b77;
-                    --button-active-color: #151f41;
-                    --button-disabled-color: #313d53;
-                    scrollbar-color: #7272c2 #223;
-                    -webkit-tap-highlight-color: transparent;
-                    font-family: ForcedSquare, Arial, sans-serif;
-                    line-height: 1;
-                    position: relative;
-                    border: none;
-                    color: var(--text-color);
-                    font-size: 32px;
-                    pointer-events: auto;
-                    user-select: none;
-                    cursor: pointer;
-                    margin: 0;
-                    padding: 0;
-                    vertical-align: top;
-                    width: 100%;
-                    height: 100px;
-                    clip-path: polygon(0 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
-                    text-align: left;
-                    white-space: nowrap;`;
-                    selectedModel = null;
-                } else {
-                    if (selectedModel) {
-                        selectedModel.style = `    --text-color: #fff;
-                                    --text-disabled-color: #5d6a7c;
-                                    --surface-color: #28346a;
-                                    --surface-secondary-color: #212b58;
-                                    --surface-tertiary-color: #192042;
-                                    --surface-transparent-color: rgba(40, 52, 106, 0.5);
-                                    --button-color: #112052;
-                                    --button-hover-color: #334b77;
-                                    --button-active-color: #151f41;
-                                    --button-disabled-color: #313d53;
-                                    scrollbar-color: #7272c2 #223;
-                                    -webkit-tap-highlight-color: transparent;
-                                    font-family: ForcedSquare, Arial, sans-serif;
-                                    line-height: 1;
-                                    position: relative;
-                                    border: none;
-                                    color: var(--text-color);
-                                    font-size: 32px;
-                                    pointer-events: auto;
-                                    user-select: none;
-                                    cursor: pointer;
-                                    margin: 0;
-                                    padding: 0;
-                                    vertical-align: top;
-                                    width: 100%;
-                                    height: 100px;
-                                    clip-path: polygon(0 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
-                                    text-align: left;
-                                    white-space: nowrap;`;
+        const setSelected = (model, btn) => {
+            if (selectedModel?.btn) {
+                selectedModel.btn.classList.remove("selected");
+            }
+            if (selectedModel?.model === model) {
+                selectedModel = null;
+            } else {
+                btn.classList.add("selected");
+                selectedModel = { model, btn };
+            }
+            includeButton.disabled = selectedModel == null;
+        };
 
-                    }
-                    modelMainButton.style = `    --text-color: #fff;
-                                --text-disabled-color: #5d6a7c;
-                                --surface-color: #28346a;
-                                --surface-secondary-color: #212b58;
-                                --surface-tertiary-color: #192042;
-                                --surface-transparent-color: rgba(40, 52, 106, 0.5);
-                                --button-color: #112052;
-                                --button-hover-color: #334b77;
-                                --button-active-color: #151f41;
-                                --button-disabled-color: #313d53;
-                                scrollbar-color: #7272c2 #223;
-                                -webkit-tap-highlight-color: transparent;
-                                font-family: ForcedSquare, Arial, sans-serif;
-                                background: var(--button-hover-color);
-                                line-height: 1;
-                                position: relative;
-                                border: none;
-                                color: var(--text-color);
-                                font-size: 32px;
-                                pointer-events: auto;
-                                user-select: none;
-                                cursor: pointer;
-                                margin: 0;
-                                padding: 0;
-                                vertical-align: top;
-                                width: 100%;
-                                height: 100px;
-                                clip-path: polygon(0 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
-                                text-align: left;
-                                white-space: nowrap;`;
-                    selectedModel = modelMainButton;
-                    removeButton.disabled = false;
-                    loadButton.disabled = false;
+        const renderList = () => {
+            listContainer.innerHTML = "";
+            if (this.models.length === 0) {
+                const empty = document.createElement("p");
+                empty.className = "error-message";
+                empty.textContent = "No models loaded. Use Add to import one.";
+                listContainer.appendChild(empty);
+                return;
+            }
+            for (const model of this.models) {
+                const btn = document.createElement("button");
+                btn.className = "button main";
+                if (selectedModel?.model === model) {
+                    btn.classList.add("selected");
                 }
-            });
+                const isIncluded = this.loadedInEditor.includes(model.url);
+                const blockCount = Object.keys(model.blocks).length;
+                btn.innerHTML = `
+                    <div class="left">
+                        <p>${model.url.replace(/^https?:\/\//, "")}</p>
+                        <p style="font-size:18px;opacity:0.6;">${blockCount} block${blockCount !== 1 ? "s" : ""} · ${isIncluded ? "✓ Included" : "Excluded"}</p>
+                    </div>
+                    <img class="checkmark" src="images/checkmark.svg">
+                `;
+                btn.addEventListener("click", () => setSelected(model, btn));
+                listContainer.appendChild(btn);
+            }
+        };
+        renderList();
 
-            let leftDiv = document.createElement("div");
-            leftDiv.style = `    --text-color: #fff;
-                --text-disabled-color: #5d6a7c;
-                --surface-color: #28346a;
-                --surface-secondary-color: #212b58;
-                --surface-tertiary-color: #192042;
-                --surface-transparent-color: rgba(40, 52, 106, 0.5);
-                --button-color: #112052;
-                --button-hover-color: #334b77;
-                --button-active-color: #151f41;
-                --button-disabled-color: #313d53;
-                scrollbar-color: #7272c2 #223;
-                -webkit-tap-highlight-color: transparent;
-                color: var(--text-color);
-                font-size: 32px;
-                pointer-events: auto;
-                user-select: none;
-                cursor: pointer;
-                text-align: left;
-                white-space: nowrap;
-                font-family: ForcedSquare, Arial, sans-serif;
-                line-height: 1;
-                display: inline-block;
-                vertical-align: top;`;
-            leftDiv.innerHTML = `<p style="    --text-color: #fff;
-                --text-disabled-color: #5d6a7c;
-                --surface-color: #28346a;
-                --surface-secondary-color: #212b58;
-                --surface-tertiary-color: #192042;
-                --surface-transparent-color: rgba(40, 52, 106, 0.5);
-                --button-color: #112052;
-                --button-hover-color: #334b77;
-                --button-active-color: #151f41;
-                --button-disabled-color: #313d53;
-                scrollbar-color: #7272c2 #223;
-                -webkit-tap-highlight-color: transparent;
-                pointer-events: auto;
-                user-select: none;
-                cursor: pointer;
-                text-align: left;
-                white-space: nowrap;
-                font-family: ForcedSquare, Arial, sans-serif;
-                line-height: 1;
-                margin: 0;
-                padding: 12px;
-                font-size: 28px;
-                color: var(--text-color);">  ${modelUrl.split("://")[1]}<br>${this.loadedInEditor.indexOf(modelUrl) !== -1 ? "Included" : "Excluded"}</p>`;
+        // --- bottom button bar ---
+        const buttonBar = document.createElement("div");
+        buttonBar.className = "button-bar";
 
-            let rightDiv = document.createElement("div");
-            rightDiv.style = `    --text-color: #fff;
-                --text-disabled-color: #5d6a7c;
-                --surface-color: #28346a;
-                --surface-secondary-color: #212b58;
-                --surface-tertiary-color: #192042;
-                --surface-transparent-color: rgba(40, 52, 106, 0.5);
-                --button-color: #112052;
-                --button-hover-color: #334b77;
-                --button-active-color: #151f41;
-                --button-disabled-color: #313d53;
-                scrollbar-color: #7272c2 #223;
-                -webkit-tap-highlight-color: transparent;
-                color: var(--text-color);
-                font-size: 32px;
-                pointer-events: auto;
-                user-select: none;
-                cursor: pointer;
-                text-align: left;
-                white-space: nowrap;
-                font-family: ForcedSquare, Arial, sans-serif;
-                line-height: 1;
-                display: inline-block;
-                vertical-align: top;`;
-
-            modelMainButton.appendChild(leftDiv);
-            modelMainButton.appendChild(rightDiv);
-            modelDiv.appendChild(modelMainButton);
-            modelsContainer.appendChild(modelDiv);
-        }
-
-        let buttonWrapper = document.createElement("div");
-        buttonWrapper.className = "button-wapper";
-        modelsDiv.appendChild(buttonWrapper);
-
-        let backButton = document.createElement("button");
-        backButton.className = "button back";
-        backButton.style = "margin: 10px 0; float: left;padding: 10px";
-        backButton.innerHTML = `<img class="button-icon" src="images/back.svg" style="margin: 0 5"> Back`;
+        const backButton = document.createElement("button");
+        backButton.className = "button";
+        backButton.innerHTML = `<img class="button-icon" src="images/back.svg"> Back`;
         backButton.addEventListener("click", () => {
-            // this.pApi.soundManager.playUIClick();
             for (const element of hiddenMenuElements) element.classList.remove("hidden");
-            modelsDiv.remove();
+            panel.remove();
         });
-        buttonWrapper.appendChild(backButton);
+        buttonBar.appendChild(backButton);
 
-        let addButton = document.createElement("button");
-        addButton.className = "button back";
-        addButton.style = "margin: 10px 0; float: left;padding: 10px";
-        addButton.innerHTML = `<img class="button-icon" src="images/load.svg" style="margin: 0 5"> Add`;
+        const addButton = document.createElement("button");
+        addButton.className = "button right";
+        addButton.innerHTML = `<img class="button-icon" src="images/import.svg"> Add`;
         addButton.addEventListener("click", () => {
-            // this.pApi.soundManager.playUIClick();
-            modelsDiv.remove();
+            panel.remove();
             this.promptUserForNewModel();
         });
-        buttonWrapper.appendChild(addButton);
+        buttonBar.appendChild(addButton);
 
-        let loadButton = document.createElement("button");
-        loadButton.className = "button back";
-        loadButton.style = "margin: 10px 0; float: left;padding: 10px";
-        loadButton.innerHTML = `<img class="button-icon" src="images/load.svg" style="margin: 0 5"> Include/Exclude`;
-        loadButton.addEventListener("click", () => {
-            // this.pApi.soundManager.playUIClick();
-            if(!selectedModel) return;
+        const includeButton = document.createElement("button");
+        includeButton.className = "button right";
+        includeButton.disabled = true;
+        includeButton.innerHTML = `<img class="button-icon" src="images/apply.svg"> Include / Exclude`;
+        includeButton.addEventListener("click", () => {
+            if (selectedModel == null) return;
+            const url = selectedModel.model.url;
+            const idx = this.loadedInEditor.indexOf(url);
+            if (idx === -1) {
+                this.loadedInEditor.push(url);
+            } else {
+                this.loadedInEditor.splice(idx, 1);
+            }
             this.trackUrlsSelected = true;
-            this.loadedInEditor.indexOf(selectedModel.id) === -1 ? this.loadedInEditor.push(selectedModel.id) : this.loadedInEditor.splice(this.loadedInEditor.indexOf(selectedModel.id), 1);
-            modelsDiv.remove();
-            this.hotLoadSimWorkerFromUrls(this.loadedInEditor).then(() => this.showBlockList()).catch((error) => console.error("PolyBlockLoader failed to update editor models", error));
+            renderList();
+            this.hotLoadSimWorkerFromUrls(this.loadedInEditor).catch(
+                (error) => console.error("PolyBlockLoader failed to update editor models", error),
+            );
         });
-        buttonWrapper.appendChild(loadButton);
+        buttonBar.appendChild(includeButton);
 
-        let removeButton = document.createElement("button");
-        removeButton.className = "button back";
-        removeButton.style =
-        "margin: 10px 0; float: left;padding: 10px; margin-left: 0px;";
-        removeButton.innerHTML = `<img class="button-icon" src="images/erase.svg" style="margin: 0 5"> Remove`;
-        removeButton.title = "Registered blocks can only be unloaded by restarting PolyTrack";
-        removeButton.addEventListener("click", () => {
-            // this.pApi.soundManager.playUIClick();
-            window.alert("PMLAPI cannot unload registered blocks during this session. Restart PolyTrack to remove the model.");
-        });
-        removeButton.disabled = true;
-        loadButton.disabled = true;
-    buttonWrapper.appendChild(removeButton);
-
-        menuDiv.appendChild(modelsDiv);
+        panel.appendChild(buttonBar);
+        menuDiv.appendChild(panel);
     }
     o = async (e) => {
         var n, i, a, pml;
